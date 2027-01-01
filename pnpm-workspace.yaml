@@ -1,0 +1,11 @@
+packages:
+  - '.'
+minimumReleaseAge: 10080
+minimumReleaseAgeStrict: true
+minimumReleaseAgeExclude:
+  - '@adrianhall/*'
+  - '@cloudflare/*'
+allowBuilds:
+  workerd: true
+overrides:
+  'vite@*': 'npm:@voidzero-dev/vite-plus-core@8.4.0'

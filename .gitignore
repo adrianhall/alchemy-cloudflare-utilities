@@ -1,0 +1,14 @@
+node_modules/
+coverage/
+.env
+.env.*
+.dev.vars*
+.alchemy/
+.cloudflare/
+.wrangler/
+.DS_Store
+*.tgz
+*.tsbuildinfo
+# Keep dist tracked for direct Git installs.
+!dist/
+!dist/**

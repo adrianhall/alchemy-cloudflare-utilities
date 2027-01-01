@@ -1,0 +1,5 @@
+{
+  "globs": ["**/*.md", ".opencode/commands/*.md"],
+  "ignores": ["**/node_modules/**", "coverage/**", "dist/**"],
+  "config": { "MD013": false, "MD024": { "siblings_only": true } }
+}

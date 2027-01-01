@@ -1,0 +1,90 @@
+{
+  "name": "@adrianhall/alchemy-cloudflare-utilities",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Node.js infrastructure helpers for Cloudflare Workers applications using Alchemy v2 and the cf CLI.",
+  "license": "MIT",
+  "repository": "github:adrianhall/alchemy-cloudflare-utilities",
+  "files": [
+    "dist",
+    "skills"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./access": {
+      "types": "./dist/access.d.ts",
+      "default": "./dist/access.js"
+    }
+  },
+  "scripts": {
+    "build": "vp pack",
+    "check": "run-s check:format check:lint check:docs check:types",
+    "check:format": "vp fmt --check",
+    "check:lint": "vp lint",
+    "check:docs": "markdownlint-cli2",
+    "check:types": "tsc --noEmit",
+    "fix": "run-s fix:lint fix:format fix:docs",
+    "fix:lint": "vp lint --fix",
+    "fix:format": "vp fmt",
+    "fix:docs": "markdownlint-cli2 --fix",
+    "clean": "rm -rf dist coverage",
+    "test": "vp test run --coverage",
+    "test:unit": "vp test run --project unit"
+  },
+  "devDependencies": {
+    "@adrianhall/oxlint-plugins": "~1.0.1",
+    "@alchemy.run/cloudflare": "^2.0.0-beta.85",
+    "@cloudflare/oxlint-config": "^0.2.0",
+    "@effect/platform-node": "~4.2.1",
+    "@types/node": "^26.6.12",
+    "@vitest/coverage-v8": "^5.1.2",
+    "alchemy": "^2.0.0-beta.85",
+    "dotenv": "^18.0.10",
+    "effect": "~4.2.0",
+    "markdownlint-cli2": "~0.24.2",
+    "npm-run-all2": "~9.1.0",
+    "typescript": "^6.0.0",
+    "vite-plus": "~1.9.0",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "@alchemy.run/cloudflare": "^2.0.0-beta.85",
+    "@effect/platform-node": "~4.2.0",
+    "alchemy": "^2.0.0-beta.85",
+    "dotenv": "^18.0.0",
+    "effect": "~4.2.0",
+    "zod": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@effect/platform-node": {
+      "optional": true
+    },
+    "@alchemy.run/cloudflare": {
+      "optional": true
+    },
+    "alchemy": {
+      "optional": true
+    },
+    "dotenv": {
+      "optional": true
+    },
+    "effect": {
+      "optional": true
+    },
+    "zod": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=26.15.0"
+  },
+  "packageManager": "pnpm@12.30.1",
+  "skills": [
+    "./skills/alchemy-cloudflare-utilities"
+  ]
+}
