@@ -66,7 +66,9 @@ Both `provisionPublicAccess` and `provisionPrivateAccess` create a paired `<pref
 
 `provisionCacheRules` creates two shared-zone-safe `Demos.Cloudflare.CacheRule` resources (`<prefix>-cache-bypass-rule` and `<prefix>-cache-allow-rule`) scoped strictly to `http.host eq "<hostname>"` using single-rule CRUD on the zone's `http_request_cache_settings` entrypoint ruleset so other demos' and operators' rules are never overwritten or deleted. Pass `cloudflareProviders()` to `Stack(...)` to register `CacheRuleProvider` alongside `@alchemy.run/cloudflare`'s providers.
 
-`provisionBootstrapWorker` creates a temporary Worker that responds with HTTP 503 and has no public domain. When `hasQueueConsumers: true`, the stub exports `async queue(batch) { batch.retryAll({ delaySeconds: 60 }); }` so unprocessed Queue batches are scheduled for delayed redelivery instead of being acknowledged (the `queue` handler is omitted when disabled). After provisioning — or after any `alchemy drift --repair` or stack update/package upgrade that changes the bootstrap stub and triggers a Worker update — build the application and use `cf deploy --prebuilt --force` to restore the real Worker; for Workers with live Queue consumers, pause delivery first, restore and verify the application Worker, then resume delivery. At teardown, Alchemy uses the dependency graph to remove Workflows, then the Worker, then its stateful bindings.
+`provisionQueue` provisions a primary `Cloudflare.Queues.Queue` resource and an optional companion dead-letter queue (`deadLetterQueue: true` or an options object). By default, the primary logical ID is `'AppQueue'`, the dead-letter logical ID is `<primaryId>Dlq`, and the dead-letter physical name is `<primaryName>-dlq` in the same jurisdiction as the primary queue. Pass explicit `id` and `deadLetterQueue: { id, name }` overrides to adopt existing queues; collisions between primary and dead-letter IDs, names, or jurisdictions are rejected before provisioning. Provisioning a second queue alone does **not** route failed messages — configure consumer triggers, retry limits, and `deadLetterQueue` routing in `cloudflare.config.ts`.
+
+`provisionBootstrapWorker` creates a temporary Worker that responds with HTTP 503 and has no public domain. Set `hasQueueConsumers: true` only when `cloudflare.config.ts` attaches Queue consumer triggers to that Worker (omit it or keep `false` for producer-only Workers). When `hasQueueConsumers: true`, the stub exports `async queue(batch) { batch.retryAll({ delaySeconds: 60 }); }` so unprocessed Queue batches are scheduled for delayed redelivery instead of being acknowledged (the `queue` handler is omitted when disabled). After provisioning — or after any `alchemy drift --repair` or stack update/package upgrade that changes the bootstrap stub and triggers a Worker update — build the application and use `cf deploy --prebuilt --force` to restore the real Worker; for Workers with live Queue consumers, pause delivery first, restore and verify the application Worker, then resume delivery. At teardown, drain or inspect queued and dead-letter messages first, then let Alchemy's dependency graph remove Workflows, the Worker (detaching consumers), and its stateful bindings in reverse order.
 
 ```typescript
 import { Stack } from 'alchemy';
@@ -80,6 +82,7 @@ import {
   provisionD1,
   provisionPrivateAccess,
   provisionPublicAccess,
+  provisionQueue,
   resolveCloudflareZoneId,
   resolveAppHostname,
   resolvePrivateAccessConfig
@@ -99,6 +102,12 @@ export default Stack(
       id: 'MyDemoDb',
       name: 'my-demo-db',
       migrations: './migrations'
+    });
+
+    const jobs = yield* provisionQueue({
+      id: 'MyDemoJobsQueue',
+      name: 'my-demo-jobs',
+      deadLetterQueue: true
     });
 
     const publicAccess = yield* provisionPublicAccess({
@@ -128,13 +137,24 @@ export default Stack(
       id: 'MyDemoWorker',
       name: 'my-demo',
       bindings: {
-        DB: database
-      }
+        DB: database,
+        JOBS_QUEUE: jobs.queue,
+        // Bind the DLQ on the bootstrap Worker so `alchemy destroy` deletes the Worker
+        // (and detaches its consumer trigger referencing the DLQ) before deleting either queue.
+        JOBS_DLQ: jobs.deadLetterQueue
+      },
+      // Set `true` because `cloudflare.config.ts` attaches a Queue consumer trigger to this Worker.
+      // Omit (or set `false`) for producer-only Workers.
+      hasQueueConsumers: true
     });
 
     return {
       databaseId: database.databaseId,
       databaseName: database.databaseName,
+      jobsQueueId: jobs.queueId,
+      jobsQueueName: jobs.queueName,
+      jobsDeadLetterQueueId: jobs.deadLetterQueueId,
+      jobsDeadLetterQueueName: jobs.deadLetterQueueName,
       hostname,
       publicAccessAppId: publicAccess.applicationId,
       publicAccessPolicyId: publicAccess.policyId,
@@ -159,6 +179,10 @@ import { createStackOutputsReader } from '@adrianhall/alchemy-cloudflare-utiliti
 export const stackOutputsSchema = z.strictObject({
   databaseId: z.uuid(),
   databaseName: z.string().min(1),
+  jobsQueueId: z.string().min(1),
+  jobsQueueName: z.string().min(1),
+  jobsDeadLetterQueueId: z.string().min(1),
+  jobsDeadLetterQueueName: z.string().min(1),
   hostname: z.string().min(1),
   publicAccessAppId: z.string().min(1),
   publicAccessPolicyId: z.string().min(1),
@@ -178,3 +202,51 @@ export const readStackOutputs = createStackOutputsReader({
   packageName: '@example/my-demo'
 });
 ```
+
+### Wiring Queue producers, consumers, and DLQ routing (`cloudflare.config.ts`)
+
+Alchemy provisions the physical queues, while `cf` owns producer bindings, consumer triggers, batching, finite retry limits, and dead-letter routing:
+
+```typescript
+import { bindings, defineConfig, triggers } from 'cf/config';
+import { readStackOutputs } from './infra/stack-outputs.ts';
+
+export default defineConfig(({ mode }) => {
+  const isLocal = mode === 'development' || mode === 'test';
+  const outputs = isLocal
+    ? undefined
+    : readStackOutputs({ required: process.env.MY_DEMO_REQUIRE_STACK_OUTPUTS === 'true' });
+  const jobsQueueName = outputs?.jobsQueueName ?? 'my-demo-jobs';
+  const jobsDeadLetterQueueName = outputs?.jobsDeadLetterQueueName ?? 'my-demo-jobs-dlq';
+
+  return {
+    worker: {
+      name: 'my-demo',
+      compatibilityDate: '2026-12-17',
+      compatibilityFlags: ['nodejs_compat'],
+      entrypoint: './src/worker/index.ts',
+      env: {
+        // Producer binding used by fetch() / scheduled() handlers to enqueue work
+        JOBS_QUEUE: bindings.queue({ name: jobsQueueName })
+      },
+      // Consumer trigger routing exhausted messages to the Alchemy-provisioned DLQ.
+      // Omit `triggers.queue(...)` (and omit `hasQueueConsumers` on `provisionBootstrapWorker`)
+      // for a producer-only Worker.
+      triggers: [
+        triggers.queue({
+          name: jobsQueueName,
+          maxBatchSize: 10,
+          maxBatchTimeout: 5,
+          maxRetries: 3,
+          retryDelay: 60,
+          deadLetterQueue: jobsDeadLetterQueueName
+        })
+      ]
+    }
+  };
+});
+```
+
+- **Producer-only Workers:** Use `provisionQueue({ id: 'EventsQueue', name: 'my-demo-events' })` (standalone, no DLQ needed on the producer unless another consumer routes to one), bind `EVENTS_QUEUE: events.queue` on `provisionBootstrapWorker` with `hasQueueConsumers` omitted (`false`), and declare only `bindings.queue({ name })` in `cloudflare.config.ts`.
+- **Finite retry budgets & safe bootstrap updates:** When `hasQueueConsumers: true`, the bootstrap Worker calls `batch.retryAll({ delaySeconds: 60 })` so unprocessed batches are not acknowledged, **but** every retry still consumes the consumer's finite `maxRetries` budget (default `3`, ~3 minutes at 60s/retry) before messages move to `deadLetterQueue` — or are permanently discarded if no DLQ is configured. Before running `alchemy drift --repair` or any stack update / package upgrade that plans a bootstrap Worker update, pause delivery (`cf queues edit <queue-id> --settings-delivery-paused=true`), run Alchemy, restore the application Worker (`cf deploy --prebuilt --force`), verify health, then resume delivery (`cf queues edit <queue-id> --settings-delivery-paused=false`).
+- **Draining before teardown:** Before `alchemy destroy`, stop enqueuing new jobs, let consumers drain or inspect remaining messages (`cf queues metrics get <queue-id>`, `cf queues messages peek <queue-id>`), archive or explicitly purge unwanted messages (`cf queues purge start <queue-id> --delete-messages-permanently`), then run `alchemy destroy` and verify deletion with `cf queues list`.

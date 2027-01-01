@@ -1,6 +1,6 @@
 ---
 name: alchemy-cloudflare-utilities
-description: Authors, builds, deploys, and tears down Cloudflare Workers applications using Alchemy v2 stacks and the cf CLI. Use when creating or modifying infra/alchemy.run.ts, infra/stack-outputs.ts, cloudflare.config.ts, demo deploy or teardown scripts, or troubleshooting Alchemy and cf resource ownership, D1 migrations, Durable Objects, AI Gateway, R2, Access policies, Cache Rules, or Worker secrets.
+description: Authors, builds, deploys, and tears down Cloudflare Workers applications using Alchemy v2 stacks and the cf CLI. Use when creating or modifying infra/alchemy.run.ts, infra/stack-outputs.ts, cloudflare.config.ts, demo deploy or teardown scripts, or troubleshooting Alchemy and cf resource ownership, D1 migrations, Queues and dead-letter queues, Durable Objects, AI Gateway, R2, Access policies, Cache Rules, or Worker secrets.
 ---
 
 # Deploying Workers with Alchemy v2 and `cf`
@@ -59,8 +59,8 @@ Deploy Progress:
 
 ```text
 Teardown Progress:
-- [ ] Step 1: Confirm backups, data retention, stack, stage and authorization before running `teardown` (`teardown:infra` / `alchemy destroy`). Review dependent Workflows, Workers and bound resources.
-- [ ] Step 2: Verify resource absence via read-only `cf` inventory — including Workers, Workflows, Queues, R2, D1, Access, and Cache Rules (`cf rulesets entrypoint get http_request_cache_settings --zone "$CLOUDFLARE_ZONE_ID"`) — never trust exit 0 alone
+- [ ] Step 1: Confirm backups, data retention, stack, stage and authorization before running `teardown` (`teardown:infra` / `alchemy destroy`). Drain active Queues (inspect backlog with `cf queues metrics get <queue-id>` and DLQ entries with `cf queues messages peek <queue-id>`; purge only if discarding messages is intended) and review dependent Workflows, Workers and bound resources.
+- [ ] Step 2: Verify resource absence via read-only `cf` inventory — including Workers, Workflows, Queues (`cf queues list`), R2, D1, Access, and Cache Rules (`cf rulesets entrypoint get http_request_cache_settings --zone "$CLOUDFLARE_ZONE_ID"`) — never trust exit 0 alone
 ```
 
 ## Drift Recovery and Bootstrap Worker Hazard
@@ -91,14 +91,15 @@ Teardown Progress:
 
 ## Optional Effect Helpers (`@adrianhall/alchemy-cloudflare-utilities`)
 
-- **DO** use Effect helpers in `@adrianhall/alchemy-cloudflare-utilities` in preference to the default ones from `@alchemy.run/cloudflare` where available (`provisionBootstrapWorker` over raw `Worker(...)`, `provisionD1` over raw `D1.Database`, `provisionPublicAccess` / `provisionPrivateAccess` over raw `Access.*`, and `provisionCacheRules` over raw `Ruleset.Ruleset`).
-- **DO** fall back to raw `@alchemy.run/cloudflare` resource constructors (such as `AI.Gateway`, `Queues.Queue`, or `R2.Bucket`) only for resources that do not yet have a helper in `@adrianhall/alchemy-cloudflare-utilities`.
+- **DO** use Effect helpers in `@adrianhall/alchemy-cloudflare-utilities` in preference to the default ones from `@alchemy.run/cloudflare` where available (`provisionBootstrapWorker` over raw `Worker(...)`, `provisionD1` over raw `D1.Database`, `provisionQueue` over raw `Queues.Queue`, `provisionPublicAccess` / `provisionPrivateAccess` over raw `Access.*`, and `provisionCacheRules` over raw `Ruleset.Ruleset`).
+- **DO** fall back to raw `@alchemy.run/cloudflare` resource constructors (such as `AI.Gateway` or `R2.Bucket`) only for resources that do not yet have a helper in `@adrianhall/alchemy-cloudflare-utilities`.
 - **DON'T** use raw `@alchemy.run/cloudflare` `Ruleset.Ruleset` for zone Cache Rules (`http_request_cache_settings`) — it calls `PUT` on the shared zone entrypoint and clobbers other demos' and operators' rules. Use `provisionCacheRules(...)` with `cloudflareProviders()` instead.
 
 Available helpers (each returns an Alchemy `Effect` yielded inside `gen(function* () { ... })`):
 
 - **`provisionBootstrapWorker({ id?, name, compatibilityDate?, compatibilityFlags?, bindings?, workflows?, hasQueueConsumers? })`**: Preferred helper over raw `Worker(...)`. Provisions a static throwaway bootstrap `Cloudflare.Worker` (always `workersDev: false`, never setting `domain`, default logical ID `'AppWorker'`, default compatibility `'2026-12-17'` + `['nodejs_compat']`) with a deterministic HTTP `503` (`'Bootstrapping'`) inline ESM script, stub `WorkflowEntrypoint` subclasses for any `workflows`, an `async queue(batch) { batch.retryAll({ delaySeconds: 60 }); }` handler when `hasQueueConsumers: true` (omitted when disabled, requesting 60-second delayed batch redelivery instead of acknowledging unprocessed messages), and all provided `bindings` + `Workflow(...)` entries wired onto `env` for strict reverse-dependency teardown (`Workflows -> Worker -> stateful bindings`).
 - **`provisionD1({ id?, name, migrations?, readReplication?, ... })`**: Provisions a `Cloudflare.D1Database` with `readReplication: { mode: 'disabled' }` by default and optional declarative `./migrations`.
+- **`provisionQueue({ id?, name, jurisdiction?, messageRetentionPeriod?, deliveryDelay?, deliveryPaused?, deadLetterQueue? })`**: Provisions a primary `Cloudflare.Queues.Queue` (default logical ID `'AppQueue'`) and an optional companion dead-letter queue (`deadLetterQueue: true` or `{ id?, name?, jurisdiction?, messageRetentionPeriod?, deliveryDelay?, deliveryPaused? }`; defaults to `<primaryId>Dlq` and `<primaryName>-dlq` in the same jurisdiction). Rejects logical ID, physical name, and jurisdiction collisions. Returns `{ queue, queueId, queueName, deadLetterQueue, deadLetterQueueId, deadLetterQueueName }` (narrowed to non-undefined DLQ fields when `deadLetterQueue` is enabled). Provisioning a DLQ does not route failed messages on its own — wire `triggers.queue({ name, deadLetterQueue, maxRetries, retryDelay })` in `cloudflare.config.ts`.
 - **`provisionPublicAccess({ prefix, name, hostname, paths?, policyName?, appLauncherVisible?, ids? })`**: Provisions `<prefix>-policy` (`decision: 'bypass'`, `include: ['everyone']`) and `<prefix>-application` (`appLauncherVisible: false` by default). Omit `paths` for a hostname-level bypass, or pass `paths` for path-scoped `destinations`. Returns `{ application, policy, applicationId, audience, policyId }`.
 - **`provisionPrivateAccess({ prefix, name, hostname, paths?, accessConfig | (allowedIdps + emailDomain), policyName?, sessionDuration?, appLauncherVisible?, autoRedirectToIdentity?, ids? })`**: Provisions `<prefix>-policy` (`decision: 'allow'`) and `<prefix>-application` with hardened cookie attributes (`httpOnlyCookieAttribute: true`, `sameSiteCookieAttribute: 'lax'`), validated `allowedIdps`, `autoRedirectToIdentity`, and bounded `sessionDuration` (default `'8h'`). Returns `{ application, policy, applicationId, audience, policyId }`.
 - **`provisionCacheRules({ prefix, name, hostname, zoneId, bypassPaths?, cachePaths?, edgeTtl?, browserTtl?, ids? })`**: Provisions two shared-zone-safe `Demos.Cloudflare.CacheRule` resources strictly scoped to `http.host eq "<hostname>"`: `<prefix>-cache-bypass-rule` (`cache: false` for `/api`, `/api/*`) and `<prefix>-cache-allow-rule` (`cache: true` with `edge_ttl: { mode: 'bypass_by_default' }` and `browser_ttl: { mode: 'respect_origin' }` for `/`, `/app`, `/app/*`). Requires `cloudflareProviders()` on the `Stack` and **Zone -> Cache & Performance -> Cache Settings -> Edit** (`Cache Settings Write`) API token permission. Returns `{ bypassRule, cacheRule, rulesetId, bypassRuleId, cacheRuleId }`.
@@ -110,6 +111,14 @@ const database =
     id: 'MyDemoDb',
     name: 'my-demo-db',
     migrations: './migrations'
+  });
+
+const jobs =
+  yield
+  * provisionQueue({
+    id: 'MyDemoJobsQueue',
+    name: 'my-demo-jobs',
+    deadLetterQueue: true
   });
 
 const publicAccess =
@@ -146,8 +155,11 @@ yield
     id: 'MyDemoWorker',
     name: 'my-demo',
     bindings: {
-      DB: database
-    }
+      DB: database,
+      JOBS_QUEUE: jobs.queue,
+      JOBS_DLQ: jobs.deadLetterQueue
+    },
+    hasQueueConsumers: true
   });
 ```
 
@@ -156,4 +168,4 @@ yield
 Read these files only when working on the corresponding area:
 
 - **Config, outputs, local dev, and secrets**: See [reference/config-and-outputs.md](reference/config-and-outputs.md) for `localState()`, `loadRepoRootEnv`, Zod `createStackOutputsReader` in `infra/stack-outputs.ts`, `cloudflare.config.ts` `mode` handling, Vite `server.fs.deny` isolation, and `bindings.secret()` allowlisting.
-- **Cloudflare resource patterns**: See [reference/resources.md](reference/resources.md) for `provisionBootstrapWorker` (and Workflows), `provisionD1` and D1 migrations, SQLite Durable Objects, AI Gateway, R2 buckets, `provisionPublicAccess` / `provisionPrivateAccess` Access applications and policies, and shared-zone-safe `provisionCacheRules` (`http_request_cache_settings`).
+- **Cloudflare resource patterns**: See [reference/resources.md](reference/resources.md) for `provisionBootstrapWorker` (and Workflows), `provisionD1` and D1 migrations, `provisionQueue` (Cloudflare Queues and dead-letter queues), SQLite Durable Objects, AI Gateway, R2 buckets, `provisionPublicAccess` / `provisionPrivateAccess` Access applications and policies, and shared-zone-safe `provisionCacheRules` (`http_request_cache_settings`).

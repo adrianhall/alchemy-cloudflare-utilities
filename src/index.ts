@@ -54,6 +54,25 @@ export type {
 } from './cache-rules.ts';
 export { loadRepoRootEnv, resolveCloudflareZoneId, resolveAppHostname } from './env.ts';
 export type { LoadRepoRootEnvOptions, LoadRepoRootEnvResult } from './env.ts';
+export {
+  DEFAULT_DEAD_LETTER_QUEUE_ID_SUFFIX,
+  DEFAULT_DEAD_LETTER_QUEUE_NAME_SUFFIX,
+  DEFAULT_QUEUE_ID,
+  MAX_QUEUE_DELIVERY_DELAY_SECONDS,
+  MAX_QUEUE_MESSAGE_RETENTION_SECONDS,
+  MIN_QUEUE_DELIVERY_DELAY_SECONDS,
+  MIN_QUEUE_MESSAGE_RETENTION_SECONDS,
+  provisionQueue
+} from './queues.ts';
+export type {
+  ProvisionDeadLetterQueueOptions,
+  ProvisionQueueOptions,
+  ProvisionQueueResult,
+  ProvisionQueueWithDlqOptions,
+  ProvisionQueueWithDlqResult,
+  ProvisionStandaloneQueueOptions,
+  ProvisionStandaloneQueueResult
+} from './queues.ts';
 export { provisionD1, provisionPrivateAccess, provisionPublicAccess } from './resources.ts';
 export type {
   AccessResourceLogicalIds,

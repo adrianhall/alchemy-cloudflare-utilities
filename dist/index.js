@@ -1,5 +1,5 @@
 import { AccessConfigError, isPlaceholder, parseEmailDomain, parseIdpDomainEnv, parseIdpList, resolvePrivateAccessConfig } from "./access.js";
-import { Access, CloudflareEnvironment, D1, Worker, Workflow, isWorkflowLike, providers } from "@alchemy.run/cloudflare";
+import { Access, CloudflareEnvironment, D1, Queues, Worker, Workflow, isWorkflowLike, providers } from "@alchemy.run/cloudflare";
 import { deepEqual, isResolved } from "alchemy/Diff";
 import { effect } from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
@@ -108,7 +108,7 @@ const JS_RESERVED_WORDS = /* @__PURE__ */ new Set([
 /**
 * Validates and trims an Alchemy logical resource ID.
 */
-function normalizeLogicalId(rawId, fieldName) {
+function normalizeLogicalId$1(rawId, fieldName) {
 	const trimmed = rawId.trim();
 	if (!trimmed) throw new Error(`Bootstrap worker option \`${fieldName}\` must be a non-empty string.`);
 	return trimmed;
@@ -217,7 +217,7 @@ function buildBootstrapWorkerScript(options = {}) {
 * @throws {Error} When `id`, `name`, compatibility settings, `bindings`, or `workflows` fail validation.
 */
 function provisionBootstrapWorker(options) {
-	const logicalId = options.id !== void 0 ? normalizeLogicalId(options.id, "id") : DEFAULT_BOOTSTRAP_WORKER_ID;
+	const logicalId = options.id !== void 0 ? normalizeLogicalId$1(options.id, "id") : DEFAULT_BOOTSTRAP_WORKER_ID;
 	const name = normalizeWorkerName(options.name);
 	const compatibilityDate = options.compatibilityDate !== void 0 ? normalizeCompatibilityDate(options.compatibilityDate) : DEFAULT_BOOTSTRAP_COMPATIBILITY_DATE;
 	const compatibilityFlags = options.compatibilityFlags !== void 0 ? normalizeCompatibilityFlags(options.compatibilityFlags) : [...DEFAULT_BOOTSTRAP_COMPATIBILITY_FLAGS];
@@ -237,7 +237,7 @@ function provisionBootstrapWorker(options) {
 		if (Object.hasOwn(env, bindingName)) throw new Error(`Bootstrap worker workflow binding "${bindingName}" collides with an existing entry in \`bindings\`.`);
 		const className = normalizeWorkflowClassName(workflow.className);
 		const workflowName = normalizeWorkflowName(workflow.workflowName);
-		const workflowId = workflow.id !== void 0 ? normalizeLogicalId(workflow.id, "workflows[].id") : className;
+		const workflowId = workflow.id !== void 0 ? normalizeLogicalId$1(workflow.id, "workflows[].id") : className;
 		if (seenWorkflowIds.has(workflowId)) throw new Error(`Duplicate Alchemy logical resource ID "${workflowId}" in bootstrap worker \`workflows\` (collides with the Worker ID or another Workflow).`);
 		seenWorkflowIds.add(workflowId);
 		if (seenWorkflowNames.has(workflowName)) throw new Error(`Duplicate physical \`workflowName\` "${workflowName}" in bootstrap worker \`workflows\`.`);
@@ -890,6 +890,169 @@ function resolveCloudflareZoneId(env = process.env) {
 	if (!raw || isPlaceholder(raw) || !CLOUDFLARE_ZONE_ID_PATTERN.test(raw)) throw new Error("CLOUDFLARE_ZONE_ID is missing or invalid (expected a 32-character hexadecimal Cloudflare zone ID). Run `pnpm run setup` before deploying.");
 	return raw.toLowerCase();
 }
+// src/queues.ts
+/**
+* Default Alchemy logical resource ID for the primary queue provisioned by {@link provisionQueue}.
+*/
+const DEFAULT_QUEUE_ID = "AppQueue";
+/**
+* Suffix appended to the primary queue's Alchemy logical resource ID to derive the default dead-letter queue logical
+* ID (for example `'AppQueue'` -> `'AppQueueDlq'`).
+*/
+const DEFAULT_DEAD_LETTER_QUEUE_ID_SUFFIX = "Dlq";
+/**
+* Suffix appended to the primary queue's physical Cloudflare name to derive the default dead-letter queue name (for
+* example `'my-demo-jobs'` -> `'my-demo-jobs-dlq'`).
+*/
+const DEFAULT_DEAD_LETTER_QUEUE_NAME_SUFFIX = "-dlq";
+/**
+* Minimum allowed Cloudflare Queues message retention period in seconds (1 minute).
+*/
+const MIN_QUEUE_MESSAGE_RETENTION_SECONDS = 60;
+/**
+* Maximum allowed Cloudflare Queues message retention period in seconds (14 days; Workers Free plans cap retention at
+* 24 hours / `86400` seconds).
+*/
+const MAX_QUEUE_MESSAGE_RETENTION_SECONDS = 1209600;
+/**
+* Minimum allowed Cloudflare Queues delivery delay in seconds.
+*/
+const MIN_QUEUE_DELIVERY_DELAY_SECONDS = 0;
+/**
+* Maximum allowed Cloudflare Queues delivery delay in seconds (24 hours).
+*/
+const MAX_QUEUE_DELIVERY_DELAY_SECONDS = 86400;
+/**
+* Valid Cloudflare Queue name pattern: 1-63 lowercase ASCII letters, digits, or hyphens, starting and ending with a
+* letter or digit.
+*/
+const QUEUE_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+/**
+* Supported Cloudflare Queues data jurisdictions.
+*/
+const VALID_QUEUE_JURISDICTIONS = /* @__PURE__ */ new Set([
+	"eu",
+	"us",
+	"fedramp"
+]);
+/**
+* Validates and trims an Alchemy logical resource ID.
+*/
+function normalizeLogicalId(rawId, fieldName) {
+	const trimmed = rawId.trim();
+	if (!trimmed) throw new Error(`Queue option \`${fieldName}\` must be a non-empty string.`);
+	return trimmed;
+}
+/**
+* Validates and normalizes a physical Cloudflare Queue name.
+*/
+function normalizeQueueName(rawName, fieldName) {
+	const trimmed = rawName.trim();
+	if (!trimmed || isPlaceholder(trimmed) || !QUEUE_NAME_PATTERN.test(trimmed)) throw new Error(`Invalid queue \`${fieldName}\` "${rawName}". Provide a non-placeholder lowercase Cloudflare Queue name (1-63 characters: a-z, 0-9, hyphens; must start and end with a letter or digit).`);
+	return trimmed;
+}
+/**
+* Validates a Cloudflare Queues jurisdiction value.
+*/
+function validateJurisdiction(jurisdiction, fieldName) {
+	if (jurisdiction === void 0) return;
+	if (!VALID_QUEUE_JURISDICTIONS.has(jurisdiction)) throw new Error(`Invalid queue \`${fieldName}\` "${String(jurisdiction)}". Expected one of: 'eu', 'us', or 'fedramp'.`);
+	return jurisdiction;
+}
+/**
+* Validates a Cloudflare Queues `messageRetentionPeriod` value in seconds.
+*/
+function validateMessageRetentionPeriod(value, fieldName) {
+	if (value === void 0) return;
+	if (!Number.isInteger(value) || value < 60 || value > 1209600) throw new Error(`Invalid queue \`${fieldName}\` (${String(value)}). Expected an integer between 60 and ${MAX_QUEUE_MESSAGE_RETENTION_SECONDS} seconds.`);
+	return value;
+}
+/**
+* Validates a Cloudflare Queues `deliveryDelay` value in seconds.
+*/
+function validateDeliveryDelay(value, fieldName) {
+	if (value === void 0) return;
+	if (!Number.isInteger(value) || value < 0 || value > 86400) throw new Error(`Invalid queue \`${fieldName}\` (${String(value)}). Expected an integer between 0 and ${MAX_QUEUE_DELIVERY_DELAY_SECONDS} seconds.`);
+	return value;
+}
+/**
+* Builds Alchemy `Queues.QueueProps` while omitting unset optional properties so adopted queues keep existing
+* Cloudflare settings.
+*/
+function buildQueueProps(settings) {
+	const props = { name: settings.name };
+	if (settings.jurisdiction !== void 0) props.jurisdiction = settings.jurisdiction;
+	if (settings.messageRetentionPeriod !== void 0) props.messageRetentionPeriod = settings.messageRetentionPeriod;
+	if (settings.deliveryDelay !== void 0) props.deliveryDelay = settings.deliveryDelay;
+	if (settings.deliveryPaused !== void 0) props.deliveryPaused = settings.deliveryPaused;
+	return props;
+}
+/**
+* Resolves and validates optional dead-letter queue configuration against the primary queue specification.
+*/
+function resolveDeadLetterQueueSpec(primaryId, primaryName, primaryJurisdiction, deadLetterQueue) {
+	if (deadLetterQueue === void 0 || deadLetterQueue === false) return;
+	const dlqOptions = deadLetterQueue === true ? {} : deadLetterQueue;
+	const dlqId = dlqOptions.id !== void 0 ? normalizeLogicalId(dlqOptions.id, "deadLetterQueue.id") : `${primaryId}Dlq`;
+	if (dlqId === primaryId) throw new Error(`Dead-letter queue logical ID "${dlqId}" collides with primary queue logical ID "${primaryId}". Choose distinct logical IDs.`);
+	let dlqName;
+	if (dlqOptions.name !== void 0) dlqName = normalizeQueueName(dlqOptions.name, "deadLetterQueue.name");
+	else {
+		const defaultDlqName = `${primaryName}${DEFAULT_DEAD_LETTER_QUEUE_NAME_SUFFIX}`;
+		if (!QUEUE_NAME_PATTERN.test(defaultDlqName)) throw new Error(`Default dead-letter queue name "${defaultDlqName}" exceeds Cloudflare's 63-character queue name limit. Shorten \`name\` or pass an explicit \`deadLetterQueue.name\`.`);
+		dlqName = defaultDlqName;
+	}
+	if (dlqName === primaryName) throw new Error(`Dead-letter queue physical name "${dlqName}" collides with primary queue name "${primaryName}". Choose distinct queue names.`);
+	const explicitDlqJurisdiction = validateJurisdiction(dlqOptions.jurisdiction, "deadLetterQueue.jurisdiction");
+	if (explicitDlqJurisdiction !== void 0 && explicitDlqJurisdiction !== primaryJurisdiction) throw new Error(`Dead-letter queue \`deadLetterQueue.jurisdiction\` ("${explicitDlqJurisdiction}") must match primary queue \`jurisdiction\` (${primaryJurisdiction ? `"${primaryJurisdiction}"` : "global / unset"}).`);
+	const dlqJurisdiction = explicitDlqJurisdiction ?? primaryJurisdiction;
+	const dlqRetention = validateMessageRetentionPeriod(dlqOptions.messageRetentionPeriod, "deadLetterQueue.messageRetentionPeriod");
+	const dlqDelay = validateDeliveryDelay(dlqOptions.deliveryDelay, "deadLetterQueue.deliveryDelay");
+	return {
+		id: dlqId,
+		name: dlqName,
+		props: buildQueueProps({
+			name: dlqName,
+			jurisdiction: dlqJurisdiction,
+			messageRetentionPeriod: dlqRetention,
+			deliveryDelay: dlqDelay,
+			deliveryPaused: dlqOptions.deliveryPaused
+		})
+	};
+}
+function provisionQueue(options) {
+	const primaryId = options.id !== void 0 ? normalizeLogicalId(options.id, "id") : DEFAULT_QUEUE_ID;
+	const primaryName = normalizeQueueName(options.name, "name");
+	const primaryJurisdiction = validateJurisdiction(options.jurisdiction, "jurisdiction");
+	const primaryProps = buildQueueProps({
+		name: primaryName,
+		jurisdiction: primaryJurisdiction,
+		messageRetentionPeriod: validateMessageRetentionPeriod(options.messageRetentionPeriod, "messageRetentionPeriod"),
+		deliveryDelay: validateDeliveryDelay(options.deliveryDelay, "deliveryDelay"),
+		deliveryPaused: options.deliveryPaused
+	});
+	const resolvedDlq = resolveDeadLetterQueueSpec(primaryId, primaryName, primaryJurisdiction, options.deadLetterQueue);
+	return gen(function* () {
+		const queue = yield* Queues.Queue(primaryId, primaryProps);
+		if (resolvedDlq === void 0) return {
+			queue,
+			queueId: queue.queueId,
+			queueName: queue.queueName,
+			deadLetterQueue: void 0,
+			deadLetterQueueId: void 0,
+			deadLetterQueueName: void 0
+		};
+		const deadLetterQueue = yield* Queues.Queue(resolvedDlq.id, resolvedDlq.props);
+		return {
+			queue,
+			queueId: queue.queueId,
+			queueName: queue.queueName,
+			deadLetterQueue,
+			deadLetterQueueId: deadLetterQueue.queueId,
+			deadLetterQueueName: deadLetterQueue.queueName
+		};
+	});
+}
 // src/resources.ts
 /**
 * Validates and trims a required non-empty string option.
@@ -1150,4 +1313,4 @@ function createStackOutputsReader(config) {
 		return result.data;
 	};
 }
-export { AccessConfigError, BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS, CACHE_RULES_PHASE, CacheRule, CacheRuleApiError, CacheRuleProvider, DEFAULT_BOOTSTRAP_COMPATIBILITY_DATE, DEFAULT_BOOTSTRAP_COMPATIBILITY_FLAGS, DEFAULT_BOOTSTRAP_WORKER_ID, DEFAULT_BYPASS_CACHE_PATHS, DEFAULT_CACHE_PATHS, buildBootstrapWorkerScript, buildCacheRuleExpression, buildCacheRuleRef, cloudflareProviders, createStackOutputsReader, isPlaceholder, loadRepoRootEnv, parseEmailDomain, parseIdpDomainEnv, parseIdpList, provisionBootstrapWorker, provisionCacheRules, provisionD1, provisionPrivateAccess, provisionPublicAccess, resolveAppHostname, resolveCloudflareZoneId, resolvePrivateAccessConfig, validateZoneId };
+export { AccessConfigError, BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS, CACHE_RULES_PHASE, CacheRule, CacheRuleApiError, CacheRuleProvider, DEFAULT_BOOTSTRAP_COMPATIBILITY_DATE, DEFAULT_BOOTSTRAP_COMPATIBILITY_FLAGS, DEFAULT_BOOTSTRAP_WORKER_ID, DEFAULT_BYPASS_CACHE_PATHS, DEFAULT_CACHE_PATHS, DEFAULT_DEAD_LETTER_QUEUE_ID_SUFFIX, DEFAULT_DEAD_LETTER_QUEUE_NAME_SUFFIX, DEFAULT_QUEUE_ID, MAX_QUEUE_DELIVERY_DELAY_SECONDS, MAX_QUEUE_MESSAGE_RETENTION_SECONDS, MIN_QUEUE_DELIVERY_DELAY_SECONDS, MIN_QUEUE_MESSAGE_RETENTION_SECONDS, buildBootstrapWorkerScript, buildCacheRuleExpression, buildCacheRuleRef, cloudflareProviders, createStackOutputsReader, isPlaceholder, loadRepoRootEnv, parseEmailDomain, parseIdpDomainEnv, parseIdpList, provisionBootstrapWorker, provisionCacheRules, provisionD1, provisionPrivateAccess, provisionPublicAccess, provisionQueue, resolveAppHostname, resolveCloudflareZoneId, resolvePrivateAccessConfig, validateZoneId };
