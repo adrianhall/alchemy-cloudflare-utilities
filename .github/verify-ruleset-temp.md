@@ -1,3 +1,3 @@
 # Ruleset Verification
 
-### Skipped heading level to trigger markdownlint failure
+Temporary pull request verifying main branch ruleset checks.
