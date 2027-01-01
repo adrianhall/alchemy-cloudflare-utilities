@@ -14,6 +14,7 @@ export type {
   PrivateAccessPolicyInclude
 } from './access.ts';
 export {
+  BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS,
   buildBootstrapWorkerScript,
   DEFAULT_BOOTSTRAP_COMPATIBILITY_DATE,
   DEFAULT_BOOTSTRAP_COMPATIBILITY_FLAGS,

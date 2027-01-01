@@ -1,11 +1,16 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Stack } from 'alchemy';
 import type { ResourceLike, StackSpec } from 'alchemy';
 import { gen, map, provide, runPromise } from 'effect/Effect';
 import type { Effect } from 'effect/Effect';
 import { merge, succeed } from 'effect/Layer';
-import { describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 import { AI, Providers, Queues, R2, Workflow } from '@alchemy.run/cloudflare';
 import {
+  BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS,
   buildBootstrapWorkerScript,
   DEFAULT_BOOTSTRAP_COMPATIBILITY_DATE,
   DEFAULT_BOOTSTRAP_COMPATIBILITY_FLAGS,
@@ -17,6 +22,49 @@ import {
 interface EvaluatedStackEffect<A> {
   readonly result: A;
   readonly resources: Record<string, ResourceLike>;
+}
+
+interface BootstrapWorkerHandlers {
+  readonly fetch: () => Response | Promise<Response>;
+  readonly queue?: (batch: unknown) => Promise<void> | void;
+}
+
+const tempDirs: Array<string> = [];
+
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+/**
+ * Runtime type guard verifying the default export shape of a generated bootstrap Worker module.
+ */
+function isBootstrapWorkerHandlers(value: unknown): value is BootstrapWorkerHandlers {
+  if (typeof value !== 'object' || value === null || !('fetch' in value)) {
+    return false;
+  }
+  if (typeof value.fetch !== 'function') {
+    return false;
+  }
+  return !('queue' in value) || value.queue === undefined || typeof value.queue === 'function';
+}
+
+/**
+ * Loads a generated bootstrap Worker ESM script from a temporary file so tests can exercise its exported handlers.
+ */
+async function loadBootstrapHandlers(script: string): Promise<BootstrapWorkerHandlers> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'alchemy-utils-bootstrap-script-'));
+  tempDirs.push(dir);
+  const modulePath = path.join(dir, 'bootstrap-worker.mjs');
+  await writeFile(modulePath, script, 'utf8');
+  const imported: unknown = await import(pathToFileURL(modulePath).href);
+  if (typeof imported !== 'object' || imported === null || !('default' in imported)) {
+    throw new Error('Generated bootstrap module did not expose a default export.');
+  }
+  const defaultExport = imported.default;
+  if (!isBootstrapWorkerHandlers(defaultExport)) {
+    throw new Error('Generated bootstrap module default export did not expose expected fetch/queue handlers.');
+  }
+  return defaultExport;
 }
 
 /**
@@ -46,16 +94,73 @@ async function evaluateStackEffect<A, E>(effect: Effect<A, E, Providers>): Promi
 }
 
 describe('buildBootstrapWorkerScript', () => {
-  it('generates a minimal 503 ESM bootstrap script when no workflows or queue consumers are declared', () => {
-    expect(buildBootstrapWorkerScript()).toBe(
+  it('generates a minimal 503 ESM bootstrap script when no workflows or queue consumers are declared', async () => {
+    const defaultScript = buildBootstrapWorkerScript();
+    const disabledScript = buildBootstrapWorkerScript({ hasQueueConsumers: false });
+
+    expect(defaultScript).toBe(
       "export default { fetch() { return new Response('Bootstrapping', { status: 503 }); } };"
     );
+    expect(disabledScript).toBe(defaultScript);
+
+    const worker = await loadBootstrapHandlers(defaultScript);
+    expect(worker.queue).toBeUndefined();
+
+    const response = await worker.fetch();
+    expect(response.status).toBe(503);
+    expect(await response.text()).toBe('Bootstrapping');
   });
 
-  it('includes an empty async queue handler when hasQueueConsumers is true', () => {
-    expect(buildBootstrapWorkerScript({ hasQueueConsumers: true })).toBe(
-      "export default { fetch() { return new Response('Bootstrapping', { status: 503 }); }, async queue() {} };"
+  it('requests delayed batch redelivery without acknowledging when hasQueueConsumers is true', async () => {
+    const scriptA = buildBootstrapWorkerScript({ hasQueueConsumers: true });
+    const scriptB = buildBootstrapWorkerScript({ hasQueueConsumers: true });
+
+    expect(BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS).toBe(60);
+    expect(scriptA).toBe(scriptB);
+    expect(scriptA).toBe(
+      `export default { fetch() { return new Response('Bootstrapping', { status: 503 }); }, async queue(batch) { batch.retryAll({ delaySeconds: ${BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS} }); } };`
     );
+
+    const worker = await loadBootstrapHandlers(scriptA);
+    const response = await worker.fetch();
+    expect(response.status).toBe(503);
+    expect(await response.text()).toBe('Bootstrapping');
+    expect(typeof worker.queue).toBe('function');
+
+    const messages = [
+      {
+        id: 'msg-1',
+        timestamp: new Date('2026-01-01T00:00:00.000Z'),
+        body: { job: 'sync' },
+        attempts: 1,
+        ack: vi.fn(),
+        retry: vi.fn()
+      },
+      {
+        id: 'msg-2',
+        timestamp: new Date('2026-01-01T00:00:01.000Z'),
+        body: { job: 'index' },
+        attempts: 2,
+        ack: vi.fn(),
+        retry: vi.fn()
+      }
+    ];
+    const batch = {
+      queue: 'demo-jobs',
+      messages,
+      ackAll: vi.fn(),
+      retryAll: vi.fn()
+    };
+
+    await worker.queue?.(batch);
+
+    expect(batch.retryAll).toHaveBeenCalledTimes(1);
+    expect(batch.retryAll).toHaveBeenCalledWith({ delaySeconds: BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS });
+    expect(batch.ackAll).not.toHaveBeenCalled();
+    for (const message of messages) {
+      expect(message.ack).not.toHaveBeenCalled();
+      expect(message.retry).not.toHaveBeenCalled();
+    }
   });
 
   it('emits deterministic sorted and deduplicated WorkflowEntrypoint subclasses when workflow class names are provided', () => {
@@ -74,7 +179,7 @@ describe('buildBootstrapWorkerScript', () => {
         "import { WorkflowEntrypoint } from 'cloudflare:workers';",
         'export class FeedCleanupWorkflow extends WorkflowEntrypoint { async run() {} }',
         'export class OpmlImportWorkflow extends WorkflowEntrypoint { async run() {} }',
-        "export default { fetch() { return new Response('Bootstrapping', { status: 503 }); }, async queue() {} };"
+        `export default { fetch() { return new Response('Bootstrapping', { status: 503 }); }, async queue(batch) { batch.retryAll({ delaySeconds: ${BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS} }); } };`
       ].join('\n')
     );
   });
@@ -129,7 +234,7 @@ describe('provisionBootstrapWorker', () => {
         date: '2026-10-01',
         flags: ['nodejs_compat', 'global_fetch_strictly_public']
       },
-      script: "export default { fetch() { return new Response('Bootstrapping', { status: 503 }); }, async queue() {} };"
+      script: `export default { fetch() { return new Response('Bootstrapping', { status: 503 }); }, async queue(batch) { batch.retryAll({ delaySeconds: ${BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS} }); } };`
     });
 
     const { resources: emptyFlagResources } = await evaluateStackEffect(
@@ -206,7 +311,7 @@ describe('provisionBootstrapWorker', () => {
         "import { WorkflowEntrypoint } from 'cloudflare:workers';",
         'export class CleanupWorkflow extends WorkflowEntrypoint { async run() {} }',
         'export class ImportWorkflow extends WorkflowEntrypoint { async run() {} }',
-        "export default { fetch() { return new Response('Bootstrapping', { status: 503 }); }, async queue() {} };"
+        `export default { fetch() { return new Response('Bootstrapping', { status: 503 }); }, async queue(batch) { batch.retryAll({ delaySeconds: ${BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS} }); } };`
       ].join('\n')
     });
 

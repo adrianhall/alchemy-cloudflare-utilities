@@ -19,6 +19,13 @@ export declare const DEFAULT_BOOTSTRAP_COMPATIBILITY_DATE: "2026-12-17";
  */
 export declare const DEFAULT_BOOTSTRAP_COMPATIBILITY_FLAGS: ReadonlyArray<string>;
 /**
+ * Delay in seconds passed to `batch.retryAll({ delaySeconds })` by the bootstrap Worker's `queue()` stub when
+ * `hasQueueConsumers` is enabled. Delays redelivery instead of acknowledging unprocessed batches so a brief drift
+ * repair or stack update does not silently drop work, while slowing consumption of each Queue consumer's finite
+ * `max_retries` budget until `cf deploy --prebuilt --force` restores the real application.
+ */
+export declare const BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS: 60;
+/**
  * Declarative Workflow registration entry attached to a bootstrap Worker by {@link provisionBootstrapWorker}.
  */
 interface BootstrapWorkflowDefinition {
@@ -58,8 +65,9 @@ interface BuildBootstrapWorkerScriptOptions {
    */
   readonly workflowClassNames?: ReadonlyArray<string>;
   /**
-   * Whether to include an empty `async queue() {}` handler on the default export for Workers with Queue consumers.
-   * Defaults to `false`.
+   * Whether to include an `async queue(batch)` handler on the default export that requests delayed redelivery of the
+   * entire batch (`batch.retryAll({ delaySeconds: 60 })`) for Workers with Queue consumers. Defaults to `false`, which
+   * omits the `queue` handler.
    */
   readonly hasQueueConsumers?: boolean;
 }
@@ -100,14 +108,19 @@ interface ProvisionBootstrapWorkerOptions {
   readonly workflows?: Readonly<Record<string, BootstrapWorkflowDefinition>>;
   /**
    * Set to `true` when `cloudflare.config.ts` attaches one or more Queue consumer triggers to this Worker so the
-   * bootstrap script exports an empty `async queue() {}` handler. Defaults to `false`.
+   * bootstrap script exports an `async queue(batch)` handler that calls `batch.retryAll({ delaySeconds: 60 })` instead
+   * of acknowledging unprocessed batches. Defaults to `false`, which omits the `queue` handler.
+   *
+   * Pause Queue delivery before disruptive repairs or stack updates (including upgrading to a package release whose
+   * bootstrap stub changed, which itself can trigger a Worker update), restore the application Worker with
+   * `cf deploy --prebuilt --force`, verify it, then resume delivery.
    */
   readonly hasQueueConsumers?: boolean;
 }
 /**
  * Generates a deterministic inline ESM Worker bootstrap script that returns HTTP `503` (`'Bootstrapping'`), exports
- * stub `WorkflowEntrypoint` subclasses for any declared Workflows, and includes an empty `async queue() {}` handler
- * when Queue consumers are present.
+ * stub `WorkflowEntrypoint` subclasses for any declared Workflows, and includes an `async queue(batch)` handler calling
+ * `batch.retryAll({ delaySeconds: 60 })` when Queue consumers are present (or omits `queue` when disabled).
  *
  * @param options - Optional Workflow class names and Queue consumer flag.
  * @returns Deterministic single-module ESM Worker source string.
@@ -120,7 +133,9 @@ export declare function buildBootstrapWorkerScript(options?: BuildBootstrapWorke
  * single `alchemy destroy` tears down `Workflows -> Worker -> stateful bindings` in strict reverse dependency order.
  *
  * Immediately supersede the throwaway script during deployment using `cf deploy --prebuilt --force`. Keep inputs static
- * after initial deploy so subsequent `alchemy deploy` runs stay `noop`.
+ * after initial deploy so subsequent `alchemy deploy` runs stay `noop`; changing inputs or upgrading to a package
+ * release that modifies the generated bootstrap stub can trigger an Alchemy Worker update that temporarily restores the
+ * stub until `cf deploy --prebuilt --force` runs.
  *
  * @param options - Worker logical ID, script name, optional compatibility overrides, stateful `bindings`, `workflows`,
  *   and `hasQueueConsumers` flag.

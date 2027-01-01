@@ -26,6 +26,13 @@ const DEFAULT_BOOTSTRAP_COMPATIBILITY_DATE = "2026-12-17";
 */
 const DEFAULT_BOOTSTRAP_COMPATIBILITY_FLAGS = ["nodejs_compat"];
 /**
+* Delay in seconds passed to `batch.retryAll({ delaySeconds })` by the bootstrap Worker's `queue()` stub when
+* `hasQueueConsumers` is enabled. Delays redelivery instead of acknowledging unprocessed batches so a brief drift
+* repair or stack update does not silently drop work, while slowing consumption of each Queue consumer's finite
+* `max_retries` budget until `cf deploy --prebuilt --force` restores the real application.
+*/
+const BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS = 60;
+/**
 * Valid JavaScript identifier pattern for exported `WorkflowEntrypoint` subclass names and Worker `env` binding keys.
 */
 const JS_IDENTIFIER_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -174,8 +181,8 @@ function normalizeWorkflowName(rawWorkflowName) {
 }
 /**
 * Generates a deterministic inline ESM Worker bootstrap script that returns HTTP `503` (`'Bootstrapping'`), exports
-* stub `WorkflowEntrypoint` subclasses for any declared Workflows, and includes an empty `async queue() {}` handler
-* when Queue consumers are present.
+* stub `WorkflowEntrypoint` subclasses for any declared Workflows, and includes an `async queue(batch)` handler calling
+* `batch.retryAll({ delaySeconds: 60 })` when Queue consumers are present (or omits `queue` when disabled).
 *
 * @param options - Optional Workflow class names and Queue consumer flag.
 * @returns Deterministic single-module ESM Worker source string.
@@ -185,7 +192,7 @@ function buildBootstrapWorkerScript(options = {}) {
 	const uniqueClassNames = /* @__PURE__ */ new Set();
 	for (const rawClassName of options.workflowClassNames ?? []) uniqueClassNames.add(normalizeWorkflowClassName(rawClassName));
 	const sortedClassNames = [...uniqueClassNames].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
-	const defaultExportBody = options.hasQueueConsumers ? "fetch() { return new Response('Bootstrapping', { status: 503 }); }, async queue() {}" : "fetch() { return new Response('Bootstrapping', { status: 503 }); }";
+	const defaultExportBody = options.hasQueueConsumers ? `fetch() { return new Response('Bootstrapping', { status: 503 }); }, async queue(batch) { batch.retryAll({ delaySeconds: 60 }); }` : "fetch() { return new Response('Bootstrapping', { status: 503 }); }";
 	const lines = [];
 	if (sortedClassNames.length > 0) {
 		lines.push("import { WorkflowEntrypoint } from 'cloudflare:workers';");
@@ -200,7 +207,9 @@ function buildBootstrapWorkerScript(options = {}) {
 * single `alchemy destroy` tears down `Workflows -> Worker -> stateful bindings` in strict reverse dependency order.
 *
 * Immediately supersede the throwaway script during deployment using `cf deploy --prebuilt --force`. Keep inputs static
-* after initial deploy so subsequent `alchemy deploy` runs stay `noop`.
+* after initial deploy so subsequent `alchemy deploy` runs stay `noop`; changing inputs or upgrading to a package
+* release that modifies the generated bootstrap stub can trigger an Alchemy Worker update that temporarily restores the
+* stub until `cf deploy --prebuilt --force` runs.
 *
 * @param options - Worker logical ID, script name, optional compatibility overrides, stateful `bindings`, `workflows`,
 *   and `hasQueueConsumers` flag.
@@ -1141,4 +1150,4 @@ function createStackOutputsReader(config) {
 		return result.data;
 	};
 }
-export { AccessConfigError, CACHE_RULES_PHASE, CacheRule, CacheRuleApiError, CacheRuleProvider, DEFAULT_BOOTSTRAP_COMPATIBILITY_DATE, DEFAULT_BOOTSTRAP_COMPATIBILITY_FLAGS, DEFAULT_BOOTSTRAP_WORKER_ID, DEFAULT_BYPASS_CACHE_PATHS, DEFAULT_CACHE_PATHS, buildBootstrapWorkerScript, buildCacheRuleExpression, buildCacheRuleRef, cloudflareProviders, createStackOutputsReader, isPlaceholder, loadRepoRootEnv, parseEmailDomain, parseIdpDomainEnv, parseIdpList, provisionBootstrapWorker, provisionCacheRules, provisionD1, provisionPrivateAccess, provisionPublicAccess, resolveAppHostname, resolveCloudflareZoneId, resolvePrivateAccessConfig, validateZoneId };
+export { AccessConfigError, BOOTSTRAP_QUEUE_RETRY_DELAY_SECONDS, CACHE_RULES_PHASE, CacheRule, CacheRuleApiError, CacheRuleProvider, DEFAULT_BOOTSTRAP_COMPATIBILITY_DATE, DEFAULT_BOOTSTRAP_COMPATIBILITY_FLAGS, DEFAULT_BOOTSTRAP_WORKER_ID, DEFAULT_BYPASS_CACHE_PATHS, DEFAULT_CACHE_PATHS, buildBootstrapWorkerScript, buildCacheRuleExpression, buildCacheRuleRef, cloudflareProviders, createStackOutputsReader, isPlaceholder, loadRepoRootEnv, parseEmailDomain, parseIdpDomainEnv, parseIdpList, provisionBootstrapWorker, provisionCacheRules, provisionD1, provisionPrivateAccess, provisionPublicAccess, resolveAppHostname, resolveCloudflareZoneId, resolvePrivateAccessConfig, validateZoneId };
