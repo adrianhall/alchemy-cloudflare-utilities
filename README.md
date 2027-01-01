@@ -36,7 +36,27 @@ To run the same artifact and packaging gates used in CI locally, run `pnpm run v
 
 The [CI workflow](.github/workflows/ci.yml) runs on all pushes to `main` and all pull requests targeting `main` without path filters, using read-only `contents: read` permissions, Node.js from `.nvmrc`, pinned pnpm from `package.json`, a frozen lockfile install, and no Cloudflare credentials.
 
-Configure `main` branch protection or repository rulesets to require the single status check **`ci-pass`** (from GitHub Actions). `ci-pass` always runs and fails if any mandatory job (`check`, `test`, `build`, or `package`) fails, is skipped, or is cancelled.
+The default branch (`main`) is protected by the active GitHub repository ruleset **`Protect main`** (tracked in [`.github/rulesets/protect-main.json`](.github/rulesets/protect-main.json)):
+
+- **Required pull request and solo-maintainer merge policy:** Every change to `main` must be submitted via a pull request (merge, squash, or rebase). `required_approving_review_count` is `0` (`require_code_owner_review: false`, `require_last_push_approval: false`, `dismiss_stale_reviews_on_push: false`) so a solo maintainer is never blocked by an unavailable second reviewer.
+- **Required status check and up-to-date branch:** Pull requests require the single passing status check **`ci-pass`** from GitHub Actions (`integration_id: 15368`) and must be current with `main` (`strict_required_status_checks_policy: true`) before merging. `ci-pass` always runs and fails if any mandatory job (`check`, `test`, `build`, or `package`) fails, is skipped, or is cancelled.
+- **Blocked destructive operations:** Direct pushes, force pushes (`non_fast_forward`), and branch deletion (`deletion`) are blocked on `main`.
+- **Emergency bypass:** No standing bypass actors are configured (`bypass_actors: []`), so even the repository administrator cannot accidentally push directly to `main` or merge failing/pending CI. For a genuine break-glass emergency, the repository administrator can temporarily set enforcement to `disabled` in **Settings -> Rules -> Rulesets -> Protect main** (or via the GitHub Rulesets API), complete the emergency fix, and immediately restore `enforcement: "active"` with `bypass_actors: []`.
+- **Recovery procedure:** If the `Protect main` ruleset is disabled, altered, or deleted, reapply the canonical definition from `.github/rulesets/protect-main.json` and verify enforcement through the GitHub API:
+
+```bash
+# Re-apply to an existing ruleset ID (look up ID with `gh api repos/adrianhall/alchemy-cloudflare-utilities/rulesets`)
+gh api --method PUT repos/adrianhall/alchemy-cloudflare-utilities/rulesets/<ruleset-id> \
+  --input .github/rulesets/protect-main.json
+
+# Or recreate the ruleset if it was deleted
+gh api --method POST repos/adrianhall/alchemy-cloudflare-utilities/rulesets \
+  --input .github/rulesets/protect-main.json
+
+# Verify main reports protected=true and all expected rules are active
+gh api repos/adrianhall/alchemy-cloudflare-utilities/branches/main --jq '{name, protected}'
+gh api repos/adrianhall/alchemy-cloudflare-utilities/rules/branches/main
+```
 
 ## Usage
 
