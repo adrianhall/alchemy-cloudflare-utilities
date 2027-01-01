@@ -30,6 +30,14 @@ The Git tag includes compiled ESM and types. No install script is required. The 
 
 Run `nvm use`, `pnpm install --frozen-lockfile`, `pnpm run check`, `pnpm run test`, and `pnpm run build`. Commit the rebuilt `dist/` files before tagging the version in `package.json`. Tests run locally without Cloudflare credentials.
 
+To run the same artifact and packaging gates used in CI locally, run `pnpm run verify:dist` (rebuilds `dist/` and fails on stale, missing, or unexpected tracked or untracked `dist/` files) and `pnpm run verify:package` (verifies `pnpm pack` contents and runs clean consumer smoke tests with install scripts disabled).
+
+### Continuous Integration and Branch Protection
+
+The [CI workflow](.github/workflows/ci.yml) runs on all pushes to `main` and all pull requests targeting `main` without path filters, using read-only `contents: read` permissions, Node.js from `.nvmrc`, pinned pnpm from `package.json`, a frozen lockfile install, and no Cloudflare credentials.
+
+Configure `main` branch protection or repository rulesets to require the single status check **`ci-pass`** (from GitHub Actions). `ci-pass` always runs and fails if any mandatory job (`check`, `test`, `build`, or `package`) fails, is skipped, or is cancelled.
+
 ## Usage
 
 ### Provisioning a demo stack (`infra/alchemy.run.ts`)

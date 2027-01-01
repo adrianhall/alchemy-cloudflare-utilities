@@ -34,7 +34,9 @@
     "fix:docs": "markdownlint-cli2 --fix",
     "clean": "rm -rf dist coverage",
     "test": "vp test run --coverage",
-    "test:unit": "vp test run --project unit"
+    "test:unit": "vp test run --project unit",
+    "verify:dist": "node scripts/verify-dist.ts",
+    "verify:package": "node scripts/verify-package.ts"
   },
   "devDependencies": {
     "@adrianhall/oxlint-plugins": "~1.0.1",
