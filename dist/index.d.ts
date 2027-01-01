@@ -1,6 +1,6 @@
 import { AccessConfigError, EmailDomainParseResult, IdpDomainEnvResult, IdpListParseResult, PrivateAccessConfig, PrivateAccessPolicyInclude, isPlaceholder, parseEmailDomain, parseIdpDomainEnv, parseIdpList, resolvePrivateAccessConfig } from "./access.js";
 import { Effect } from "effect/Effect";
-import { Access, CloudflareEnvironment, D1, Providers, Worker, WorkerBindingResource, WorkflowJurisdiction, WorkflowLimits, providers } from "@alchemy.run/cloudflare";
+import { Access, CloudflareEnvironment, D1, Providers, Queues, Worker, WorkerBindingResource, WorkflowJurisdiction, WorkflowLimits, providers } from "@alchemy.run/cloudflare";
 import { StackServices } from "alchemy";
 import { Provider } from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
@@ -501,6 +501,234 @@ export declare function resolveAppHostname(workerName: string, env?: Readonly<Re
  */
 export declare function resolveCloudflareZoneId(env?: Readonly<Record<string, string | undefined>>): string;
 /**
+ * Default Alchemy logical resource ID for the primary queue provisioned by {@link provisionQueue}.
+ */
+export declare const DEFAULT_QUEUE_ID: "AppQueue";
+/**
+ * Suffix appended to the primary queue's Alchemy logical resource ID to derive the default dead-letter queue logical
+ * ID (for example `'AppQueue'` -> `'AppQueueDlq'`).
+ */
+export declare const DEFAULT_DEAD_LETTER_QUEUE_ID_SUFFIX: "Dlq";
+/**
+ * Suffix appended to the primary queue's physical Cloudflare name to derive the default dead-letter queue name (for
+ * example `'my-demo-jobs'` -> `'my-demo-jobs-dlq'`).
+ */
+export declare const DEFAULT_DEAD_LETTER_QUEUE_NAME_SUFFIX: "-dlq";
+/**
+ * Minimum allowed Cloudflare Queues message retention period in seconds (1 minute).
+ */
+export declare const MIN_QUEUE_MESSAGE_RETENTION_SECONDS: 60;
+/**
+ * Maximum allowed Cloudflare Queues message retention period in seconds (14 days; Workers Free plans cap retention at
+ * 24 hours / `86400` seconds).
+ */
+export declare const MAX_QUEUE_MESSAGE_RETENTION_SECONDS: 1209600;
+/**
+ * Minimum allowed Cloudflare Queues delivery delay in seconds.
+ */
+export declare const MIN_QUEUE_DELIVERY_DELAY_SECONDS: 0;
+/**
+ * Maximum allowed Cloudflare Queues delivery delay in seconds (24 hours).
+ */
+export declare const MAX_QUEUE_DELIVERY_DELAY_SECONDS: 86400;
+/**
+ * Optional configuration for the dead-letter queue provisioned alongside the primary queue by {@link provisionQueue}.
+ *
+ * Provisioning a dead-letter queue creates the underlying `Cloudflare.Queues.Queue` resource only — it does **not**
+ * route failed messages automatically. Reference `deadLetterQueueName` in your `cf` consumer trigger
+ * (`triggers.queue({ name, deadLetterQueue, maxRetries, retryDelay })`) in `cloudflare.config.ts`.
+ */
+interface ProvisionDeadLetterQueueOptions {
+  /**
+   * Optional Alchemy logical resource ID for the dead-letter `Cloudflare.Queues.Queue` resource. Defaults to
+   * `<primaryId>Dlq` (for example `'AppQueueDlq'`). Pass an explicit ID when adopting an existing stack whose logical
+   * ID differs so Alchemy updates in place instead of replacing the queue.
+   */
+  readonly id?: string;
+  /**
+   * Optional physical Cloudflare Queue name for the dead-letter queue. Defaults to `<primaryName>-dlq` (must still be
+   * 1-63 characters). Pass an explicit name when adopting an existing queue or when `<primaryName>-dlq` exceeds 63
+   * characters.
+   */
+  readonly name?: string;
+  /**
+   * Optional jurisdiction override. Must match the primary queue's `jurisdiction` because Cloudflare requires a
+   * dead-letter queue to reside in the same jurisdiction as its source queue. Defaults to the primary queue's
+   * `jurisdiction`.
+   */
+  readonly jurisdiction?: Queues.QueueJurisdiction;
+  /**
+   * Optional seconds an unconsumed dead-letter message is kept before expiry (`60` to `1209600` seconds; Cloudflare
+   * defaults to 4 days on Workers Paid and 24 hours on Workers Free).
+   */
+  readonly messageRetentionPeriod?: number;
+  /**
+   * Optional seconds to delay delivery of every message to any consumer attached to the dead-letter queue (`0` to
+   * `86400`).
+   */
+  readonly deliveryDelay?: number;
+  /**
+   * Optional flag to pause delivery of messages to any consumer attached to the dead-letter queue.
+   */
+  readonly deliveryPaused?: boolean;
+}
+/**
+ * Shared primary queue options accepted by {@link provisionQueue}.
+ */
+interface BaseProvisionQueueOptions {
+  /**
+   * Optional Alchemy logical resource ID for the primary `Cloudflare.Queues.Queue` resource. Defaults to `'AppQueue'`.
+   * Pass an explicit ID when adopting this helper on an existing stack so Alchemy updates in place instead of
+   * replacing the queue.
+   */
+  readonly id?: string;
+  /**
+   * Physical Cloudflare Queue name (1-63 lowercase ASCII letters, digits, or hyphens, starting and ending with a
+   * letter or digit; for example `'my-demo-jobs'`).
+   */
+  readonly name: string;
+  /**
+   * Optional Cloudflare Queues data jurisdiction (`'eu'`, `'us'`, or `'fedramp'`). Create-only in Cloudflare; when a
+   * dead-letter queue is also provisioned, it inherits this jurisdiction automatically.
+   */
+  readonly jurisdiction?: Queues.QueueJurisdiction;
+  /**
+   * Optional seconds an unconsumed message is kept before expiry (`60` to `1209600` seconds; Cloudflare defaults to 4
+   * days on Workers Paid and 24 hours on Workers Free).
+   */
+  readonly messageRetentionPeriod?: number;
+  /**
+   * Optional seconds to delay delivery of every message to consumers (`0` to `86400`).
+   */
+  readonly deliveryDelay?: number;
+  /**
+   * Optional flag to pause delivery of messages to consumers. Producers can still enqueue messages while paused.
+   */
+  readonly deliveryPaused?: boolean;
+}
+/**
+ * Options for provisioning a standalone queue (without a dead-letter queue) via {@link provisionQueue}.
+ */
+interface ProvisionStandaloneQueueOptions extends BaseProvisionQueueOptions {
+  /**
+   * Omit or set to `false` to provision only the primary queue without a dead-letter queue.
+   */
+  readonly deadLetterQueue?: false | undefined;
+}
+/**
+ * Options for provisioning a primary queue paired with a dead-letter queue via {@link provisionQueue}.
+ */
+interface ProvisionQueueWithDlqOptions extends BaseProvisionQueueOptions {
+  /**
+   * Pass `true` to provision a companion dead-letter queue with default naming (`<primaryId>Dlq` and
+   * `<primaryName>-dlq`, inheriting `jurisdiction`), or pass {@link ProvisionDeadLetterQueueOptions} to supply
+   * explicit adoption IDs, custom names, or independent retention/delivery settings.
+   */
+  readonly deadLetterQueue: true | ProvisionDeadLetterQueueOptions;
+}
+/**
+ * Configuration options for {@link provisionQueue}.
+ */
+interface ProvisionQueueOptions extends BaseProvisionQueueOptions {
+  /**
+   * Optional dead-letter queue configuration. Omit or set to `false` for a standalone queue, pass `true` for default
+   * companion dead-letter queue naming (`<primaryId>Dlq` and `<primaryName>-dlq`), or pass an options object for
+   * explicit adoption IDs, custom names, or settings.
+   */
+  readonly deadLetterQueue?: boolean | ProvisionDeadLetterQueueOptions;
+}
+/**
+ * Provisioned Alchemy resource and stack output identifiers returned by {@link provisionQueue} in standalone mode.
+ */
+interface ProvisionStandaloneQueueResult {
+  /**
+   * Provisioned primary `Cloudflare.Queues.Queue` resource for Worker `bindings`.
+   */
+  readonly queue: Queues.Queue;
+  /**
+   * Cloudflare queue ID (`queue.queueId`) for stack outputs and `cf queues` operations.
+   */
+  readonly queueId: Queues.Queue['queueId'];
+  /**
+   * Physical Cloudflare queue name (`queue.queueName`) for `cloudflare.config.ts` producer and consumer configuration.
+   */
+  readonly queueName: Queues.Queue['queueName'];
+  /**
+   * Always `undefined` in standalone mode.
+   */
+  readonly deadLetterQueue: undefined;
+  /**
+   * Always `undefined` in standalone mode.
+   */
+  readonly deadLetterQueueId: undefined;
+  /**
+   * Always `undefined` in standalone mode.
+   */
+  readonly deadLetterQueueName: undefined;
+}
+/**
+ * Provisioned Alchemy resources and stack output identifiers returned by {@link provisionQueue} when a dead-letter
+ * queue is enabled.
+ */
+interface ProvisionQueueWithDlqResult {
+  /**
+   * Provisioned primary `Cloudflare.Queues.Queue` resource for Worker `bindings`.
+   */
+  readonly queue: Queues.Queue;
+  /**
+   * Cloudflare queue ID (`queue.queueId`) for stack outputs and `cf queues` operations.
+   */
+  readonly queueId: Queues.Queue['queueId'];
+  /**
+   * Physical Cloudflare queue name (`queue.queueName`) for `cloudflare.config.ts` producer and consumer configuration.
+   */
+  readonly queueName: Queues.Queue['queueName'];
+  /**
+   * Provisioned dead-letter `Cloudflare.Queues.Queue` resource. Wire alongside `queue` into
+   * `provisionBootstrapWorker({ bindings })` so `alchemy destroy` deletes the Worker and detaches consumer triggers
+   * before deleting either queue.
+   */
+  readonly deadLetterQueue: Queues.Queue;
+  /**
+   * Cloudflare dead-letter queue ID (`deadLetterQueue.queueId`) for stack outputs and `cf queues` operations.
+   */
+  readonly deadLetterQueueId: Queues.Queue['queueId'];
+  /**
+   * Physical Cloudflare dead-letter queue name (`deadLetterQueue.queueName`). Pass this to
+   * `triggers.queue({ name: queueName, deadLetterQueue: deadLetterQueueName, maxRetries })` in `cloudflare.config.ts`
+   * so Cloudflare routes failed messages after retries are exhausted.
+   */
+  readonly deadLetterQueueName: Queues.Queue['queueName'];
+}
+/**
+ * Union of standalone and dead-letter-enabled results returned by {@link provisionQueue}.
+ */
+type ProvisionQueueResult = ProvisionStandaloneQueueResult | ProvisionQueueWithDlqResult;
+/**
+ * Provisions a primary Cloudflare Queue and an optional companion dead-letter queue in Alchemy while keeping consumer
+ * triggers, batching, retry limits, and dead-letter routing in `cf` (`cloudflare.config.ts`).
+ *
+ * Naming defaults:
+ * - Primary logical ID: `options.id ?? 'AppQueue'`
+ * - Dead-letter logical ID: `deadLetterQueue.id ?? '<primaryId>Dlq'`
+ * - Dead-letter physical name: `deadLetterQueue.name ?? '<primaryName>-dlq'`
+ *
+ * Provisioning a dead-letter queue creates the second `Cloudflare.Queues.Queue` resource in the same jurisdiction as
+ * the primary queue, **not** the routing rule. Always wire `deadLetterQueue: outputs.jobsDeadLetterQueueName` inside
+ * `triggers.queue(...)` in `cloudflare.config.ts` so messages that exhaust `maxRetries` move to the DLQ instead of
+ * being discarded.
+ *
+ * @param options - Primary queue logical ID, physical name, optional Cloudflare Queue settings, and optional
+ *   dead-letter queue configuration.
+ * @returns Alchemy Effect yielding typed queue resources and stack output identifiers (`queue`, `queueId`,
+ *   `queueName`, plus `deadLetterQueue`, `deadLetterQueueId`, and `deadLetterQueueName` when enabled).
+ * @throws {Error} When logical IDs, queue names, or queue settings fail validation, or when primary and dead-letter
+ *   resources collide in logical ID, physical name, or jurisdiction.
+ */
+export declare function provisionQueue(options: ProvisionQueueWithDlqOptions): Effect<ProvisionQueueWithDlqResult, never, Providers>;
+export declare function provisionQueue(options: ProvisionStandaloneQueueOptions): Effect<ProvisionStandaloneQueueResult, never, Providers>;
+export declare function provisionQueue(options: ProvisionQueueOptions): Effect<ProvisionQueueResult, never, Providers>;
+/**
  * Configuration options for {@link provisionD1}.
  */
 interface ProvisionD1Options {
@@ -761,4 +989,4 @@ type StackOutputsReader<T> = (options?: ReadStackOutputsOptions) => T | undefine
  * @returns Reusable reader function returning validated outputs or `undefined` when absent and optional.
  */
 export declare function createStackOutputsReader<TSchema extends z.ZodType>(config: CreateStackOutputsReaderOptions<TSchema>): StackOutputsReader<z.infer<TSchema>>;
-export { AccessConfigError, type AccessResourceLogicalIds, type BootstrapWorkflowDefinition, type BuildBootstrapWorkerScriptOptions, type CacheRuleActionParameters, type CacheRuleAttributes, type CacheRuleLogicalIds, type CacheRuleProps, type CacheRuleProviderOptions, type CacheRuleTtlSetting, type CacheTtlMode, type CloudflareProvidersLayer, type CloudflareStackProviders, type CreateStackOutputsReaderOptions, type EmailDomainParseResult, type IdpDomainEnvResult, type IdpListParseResult, type LoadRepoRootEnvOptions, type LoadRepoRootEnvResult, type PrivateAccessConfig, type PrivateAccessPolicyInclude, type ProvisionAccessResult, type ProvisionBootstrapWorkerOptions, type ProvisionCacheRulesOptions, type ProvisionCacheRulesResult, type ProvisionD1Options, type ProvisionPrivateAccessDirectOptions, type ProvisionPrivateAccessFromConfigOptions, type ProvisionPrivateAccessOptions, type ProvisionPublicAccessOptions, type ReadStackOutputsOptions, type StackOutputsReader, isPlaceholder, parseEmailDomain, parseIdpDomainEnv, parseIdpList, resolvePrivateAccessConfig };
+export { AccessConfigError, type AccessResourceLogicalIds, type BootstrapWorkflowDefinition, type BuildBootstrapWorkerScriptOptions, type CacheRuleActionParameters, type CacheRuleAttributes, type CacheRuleLogicalIds, type CacheRuleProps, type CacheRuleProviderOptions, type CacheRuleTtlSetting, type CacheTtlMode, type CloudflareProvidersLayer, type CloudflareStackProviders, type CreateStackOutputsReaderOptions, type EmailDomainParseResult, type IdpDomainEnvResult, type IdpListParseResult, type LoadRepoRootEnvOptions, type LoadRepoRootEnvResult, type PrivateAccessConfig, type PrivateAccessPolicyInclude, type ProvisionAccessResult, type ProvisionBootstrapWorkerOptions, type ProvisionCacheRulesOptions, type ProvisionCacheRulesResult, type ProvisionD1Options, type ProvisionDeadLetterQueueOptions, type ProvisionPrivateAccessDirectOptions, type ProvisionPrivateAccessFromConfigOptions, type ProvisionPrivateAccessOptions, type ProvisionPublicAccessOptions, type ProvisionQueueOptions, type ProvisionQueueResult, type ProvisionQueueWithDlqOptions, type ProvisionQueueWithDlqResult, type ProvisionStandaloneQueueOptions, type ProvisionStandaloneQueueResult, type ReadStackOutputsOptions, type StackOutputsReader, isPlaceholder, parseEmailDomain, parseIdpDomainEnv, parseIdpList, resolvePrivateAccessConfig };
